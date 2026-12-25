@@ -1,0 +1,10 @@
+# Python 3.10.12. Install torch and torchvision from the CUDA 12.8 index first.
+numpy==2.2.6
+torch==2.8.0
+torchvision==0.23.0
+transformers==5.5.2
+tokenizers==0.22.2
+huggingface-hub==1.9.2
+accelerate==1.12.0
+safetensors==0.7.0
+Pillow==12.3.0

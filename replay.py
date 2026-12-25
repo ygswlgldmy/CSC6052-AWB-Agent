@@ -1,4 +1,4 @@
-"""Replay the aggregate controller decisions and score Table 1 on native LEVI images."""
+"""Score archived aggregate counts or fresh model decisions on native LEVI images."""
 import argparse
 import json
 from pathlib import Path
@@ -21,8 +21,8 @@ def held_out(config):
     return sorted(set(range(1, 701)) - sony - phone)
 
 
-def replay(config, run):
-    """Each row stores the A-H vote histogram and a separate changed count."""
+def archived_decisions(run):
+    """Each released row stores the A-H histogram and a separate changed count."""
     rows = np.asarray(run["rounds"])
     if rows.shape != (30, 9) or rows.dtype.kind not in "iu":
         raise ValueError("Expected 30 rounds of integer counts")
@@ -32,6 +32,36 @@ def replay(config, run):
     # At least half the L1 distance from the first histogram must switch.
     if (2 * changed < np.abs(counts - counts[0]).sum(axis=1)).any():
         raise ValueError("Changed count inconsistent with vote histograms")
+    return counts, int(changed.sum())
+
+
+def fresh_decisions(config, run, arm):
+    """Recompute the changed count by matching each photo to its first vote."""
+    if run["arm"] != arm or run["ids"] != config["calibration_sony"]:
+        raise ValueError(f"{arm}: wrong condition or image order")
+    votes = np.asarray([row["votes"] for row in run["trace"]])
+    if votes.shape != (30, 30) or votes.dtype.kind not in "iu":
+        raise ValueError(f"{arm}: expected 30 rounds with 30 integer votes each")
+    if (votes < 0).any() or (votes > 7).any():
+        raise ValueError(f"{arm}: expected vote indices 0 to 7")
+    times = np.asarray([row["seconds"] for row in run["trace"]], dtype=float)
+    if not np.isfinite(times).all() or times[0] <= 0 or (np.diff(times) < 0).any():
+        raise ValueError(f"{arm}: invalid elapsed times")
+    return votes, int(np.count_nonzero(votes != votes[0]))
+
+
+def replay(config, arm, fresh=None):
+    if fresh is None:
+        run = config["runs"][arm]
+        rows, changed = archived_decisions(run)
+        seconds = run["seconds"]
+    else:
+        path = fresh / f"{arm}.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing {path}. Use --arms to select completed runs.")
+        run = json.loads(path.read_text(encoding="utf8"))
+        rows, changed = fresh_decisions(config, run, arm)
+        seconds = run["trace"][-1]["seconds"]
     angles = np.arange(8) * np.pi / 4
     rays = np.column_stack([np.cos(angles), np.sin(angles)])
     axes = np.asarray(config["axes"])
@@ -39,13 +69,23 @@ def replay(config, run):
     theta = np.zeros(2)
     step = config["initial_step"]
     previous = None
-    for votes in counts:
-        direction = -(votes @ rays) / 30
+    for i, row in enumerate(rows):
+        # Preserve inference summation order when individual votes are available.
+        direction = -(row @ rays) / 30 if fresh is None else -rays[row].mean(0)
         if previous is not None and previous @ direction < 0:
             step *= 0.5
         theta = np.clip(theta + np.log(2) * step * (direction @ inverse), *config["bounds"])
+        if fresh is not None:
+            recorded = run["trace"][i]
+            saved = np.asarray(recorded["theta"])
+            if (
+                recorded["step"] != step
+                or saved.shape != (2,)
+                or not np.allclose(theta, saved, rtol=0, atol=1e-11)
+            ):
+                raise ValueError(f"{arm}: inconsistent controller at update {i + 1}")
         previous = direction
-    return theta @ axes, int(changed.sum())
+    return theta @ axes, changed, seconds
 
 
 def gray_world(root, image_id):
@@ -72,35 +112,49 @@ def unit(x):
     return x / np.linalg.norm(x, axis=1, keepdims=True)
 
 
-def table(config, gray, reference):
+def table(results, gray, reference):
     print("Run      Changed    Mean   Median   Seconds")
-    for arm in ARMS:
-        run = config["runs"][arm]
-        (r, b), changed = replay(config, run)
+    for arm, ((r, b), changed, seconds) in results.items():
         prediction = gray * np.exp([r, 0.0, b])
         cosine = (unit(prediction) * unit(reference)).sum(axis=1)
         errors = np.degrees(np.arccos(np.clip(cosine, -1, 1)))
-        print(f"{arm:8} {changed:7d} {errors.mean():7.3f} {np.median(errors):8.3f} {run['seconds']:9.1f}")
+        print(f"{arm:8} {changed:7d} {errors.mean():7.3f} {np.median(errors):8.3f} {seconds:9.1f}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="LEVI directory with img/, msk/ and gt.mat")
-    parser.add_argument("--download", action="store_true", help="Download LEVI into a new directory")
+    parser.add_argument("--fresh", type=Path, help="Read only new traces from calibrate.py")
+    parser.add_argument("--arms", nargs="+", choices=ARMS, default=ARMS)
+    parser.add_argument(
+        "--download", action="store_true", help="Download LEVI into a new directory"
+    )
     args = parser.parse_args()
+    config = json.loads(Path(__file__).with_name("table1.json").read_text(encoding="utf8"))
+    if args.fresh is not None:
+        config.pop("runs", None)
+        print(f"Using fresh decisions from {args.fresh}")
+    else:
+        print("Using archived counts from table1.json")
+    ids = held_out(config)
+    results = {arm: replay(config, arm, args.fresh) for arm in args.arms}
     root = args.root
     if args.download:
         import gdown
+
         if root.exists():
-            parser.error("Use a new directory for downloads or omit --download to use existing files")
+            parser.error(
+                "Use a new directory for downloads or omit --download to use existing files"
+            )
         gdown.download_folder(url=LEVI, output=str(root), quiet=False)
-    matches = [p.parent for p in root.rglob("gt.mat")
-               if (p.parent / "img").is_dir() and (p.parent / "msk").is_dir()]
+    matches = [
+        p.parent
+        for p in root.rglob("gt.mat")
+        if (p.parent / "img").is_dir() and (p.parent / "msk").is_dir()
+    ]
     if len(matches) != 1:
         parser.error("Expected one extracted LEVI dataset. See README.md for manual download.")
     root = matches[0]
-    config = json.loads(Path(__file__).with_name("table1.json").read_text(encoding="utf8"))
-    ids = held_out(config)
     gray = []
     for n, i in enumerate(ids, 1):
         gray.append(gray_world(root, i))
@@ -109,7 +163,7 @@ def main():
     reference = loadmat(root / "gt.mat")["gt"]
     if reference.shape != (700, 3) or not np.isfinite(reference).all():
         raise ValueError("Expected 700 RGB reference illuminants")
-    table(config, np.asarray(gray), reference[np.asarray(ids) - 1])
+    table(results, np.asarray(gray), reference[np.asarray(ids) - 1])
 
 
 if __name__ == "__main__":
